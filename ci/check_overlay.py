@@ -62,8 +62,14 @@ def check_manifest(root: Path) -> None:
     if "ExteralessIcon" in manifest or "ExteralessIcon" in manifest:
         fail("manifest: inherited launcher alias still present")
     aliases = re.findall(r"<activity-alias\b", manifest)
-    if len(aliases) != 1:
-        fail(f"manifest: expected 1 activity-alias, found {len(aliases)}")
+    if len(aliases) != 2:
+        fail(f"manifest: expected 2 activity-alias (launcher + CallsActivity), found {len(aliases)}")
+    if 'android:name="org.telegram.ui.CallsActivity"' not in manifest:
+        fail("manifest: CallsActivity alias is missing")
+    if "vnd.com.exteraless.app" in manifest:
+        fail("manifest: old contact mime type still present")
+    if f"vnd.{PACKAGE_ID}" not in manifest:
+        fail("manifest: new contact mime type missing")
 
     for bad in ("AyuIcon", "BlueprintIcon", "NyaIcon", "QuackIcon"):
         if f"org.telegram.messenger.{bad}" in manifest:

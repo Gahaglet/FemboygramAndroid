@@ -156,14 +156,28 @@ def patch_manifest(root: Path) -> None:
     if len(blocks) < 2:
         fail(f"manifest: expected several activity-alias blocks, found {len(blocks)}")
 
-    kept = 0
+    kept_launcher = 0
     for block in blocks:
-        if "org.telegram.messenger.FemboygramIcon" in block:
-            kept += 1
+        name_match = re.search(r'android:name="([^"]+)"', block)
+        if not name_match:
+            fail("manifest: activity-alias without android:name")
+        name = name_match.group(1)
+        if name == "org.telegram.messenger.FemboygramIcon":
+            kept_launcher += 1
             continue
-        text = text.replace(block, "")
-    if kept != 1:
-        fail(f"manifest: expected exactly one Femboygram alias, kept {kept}")
+        # Only launcher icons (org.telegram.messenger.*Icon) are pruned.
+        # CallsActivity is a functional alias for contact call intents and stays.
+        if re.fullmatch(r"org\.telegram\.messenger\.\w+Icon", name):
+            text = text.replace(block, "")
+    if kept_launcher != 1:
+        fail(f"manifest: expected exactly one Femboygram alias, kept {kept_launcher}")
+    if "org.telegram.messenger.ExteralessIcon" in text:
+        fail("manifest: inherited launcher alias still present")
+    if 'android:name="org.telegram.ui.CallsActivity"' not in text:
+        fail("manifest: CallsActivity alias was removed")
+
+    # Contact profile/call mime types follow the application id.
+    text = text.replace("vnd.com.exteraless.app", f"vnd.{PACKAGE_ID}")
 
     # The only visible launcher entry must not keep the inherited brand comment.
     text = text.replace(
