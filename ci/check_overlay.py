@@ -130,6 +130,10 @@ def check_icons(root: Path) -> None:
         "drawable/exteraless_icon_background.xml",
         "drawable/exteraless_icon_monochrome.xml",
         "drawable-anydpi/exteraless_notification.xml",
+        "drawable-mdpi/notification.webp",
+        "drawable-hdpi/notification.webp",
+        "drawable-xhdpi/notification.webp",
+        "drawable-xxhdpi/notification.webp",
     ]
     for relative in required:
         path = res / relative

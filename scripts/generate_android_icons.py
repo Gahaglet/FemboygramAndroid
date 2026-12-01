@@ -13,6 +13,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Iterable
 
@@ -38,6 +39,14 @@ INAPP_SIZES = {
     "xhdpi": 144,
     "xxhdpi": 216,
     "xxxhdpi": 288,
+}
+
+# Status bar icons are 24dp; upstream ships four densities.
+NOTIFICATION_SIZES = {
+    "mdpi": 24,
+    "hdpi": 36,
+    "xhdpi": 48,
+    "xxhdpi": 72,
 }
 
 HEART_PATH = (
@@ -104,6 +113,54 @@ def _save_rounded(master: Image.Image, target: Path, size: int) -> None:
 def _save_circle(master: Image.Image, target: Path, size: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     _circle(master, size).save(target, format="PNG", optimize=True)
+
+
+def _heart_mask(size: int) -> Image.Image:
+    """Anti-aliased white-heart mask drawn from the classic heart curve."""
+    scale = 8
+    canvas = max(size * scale, 64)
+    points = []
+    for step in range(720):
+        t = step * 2.0 * math.pi / 720
+        points.append(
+            (
+                16.0 * math.sin(t) ** 3,
+                13.0 * math.cos(t)
+                - 5.0 * math.cos(2.0 * t)
+                - 2.0 * math.cos(3.0 * t)
+                - math.cos(4.0 * t),
+            )
+        )
+    min_x = min(p[0] for p in points)
+    max_x = max(p[0] for p in points)
+    min_y = min(p[1] for p in points)
+    max_y = max(p[1] for p in points)
+    width = max_x - min_x
+    height = max_y - min_y
+    inner = canvas * 0.88
+    ratio = min(inner / width, inner / height)
+    center_x = (min_x + max_x) / 2.0
+    center_y = (min_y + max_y) / 2.0
+    mapped = [
+        (
+            canvas / 2.0 + (x - center_x) * ratio,
+            canvas / 2.0 - (y - center_y) * ratio,
+        )
+        for x, y in points
+    ]
+    mask = Image.new("L", (canvas, canvas), 0)
+    ImageDraw.Draw(mask).polygon(mapped, fill=255)
+    return mask.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def generate_notification_icons() -> None:
+    for folder, size in NOTIFICATION_SIZES.items():
+        icon = Image.new("RGBA", (size, size), (255, 255, 255, 0))
+        white = Image.new("RGBA", (size, size), (255, 255, 255, 255))
+        icon.paste(white, (0, 0), _heart_mask(size))
+        target = RES / f"drawable-{folder}" / "notification.webp"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        icon.save(target, format="WEBP", lossless=True)
 
 
 def generate_launcher_icons(master: Image.Image) -> None:
@@ -217,6 +274,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     generate_preview(master)
     generate_launcher_icons(master)
     generate_inapp_pictures(master)
+    generate_notification_icons()
     generate_vector_resources()
     print(f"Generated Android icons in {RES}")
     return 0
