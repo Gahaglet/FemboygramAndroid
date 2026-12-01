@@ -1,0 +1,192 @@
+name: Build Femboygram APK
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      native_target:
+        description: "ABI to build"
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - universal
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: https://github.com/exteraless/exteraless.git
+  UPSTREAM_COMMIT: 996db78c7bba8c6fc4e33d85ede9db21141aa12a
+  APP_VERSION: "13.3.1"
+  CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+  CCACHE_HARDLINK: "true"
+  CCACHE_NOHASHDIR: "true"
+  CCACHE_MAXSIZE: "2G"
+
+jobs:
+  build:
+    name: Gradle release
+    runs-on: ubuntu-latest
+    env:
+      NATIVE_TARGET: ${{ inputs.native_target || 'arm64-v8a' }}
+
+    steps:
+      - name: Checkout overlay
+        uses: actions/checkout@v7
+
+      - name: Clone pinned exteraless
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin "$UPSTREAM_REPO"
+          if ! git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT"; then
+            echo "Direct SHA fetch failed, falling back to main"
+            git -C upstream fetch --depth 1 origin main
+          fi
+          git -C upstream checkout --detach FETCH_HEAD
+          ACTUAL=$(git -C upstream rev-parse HEAD)
+          if [ "$ACTUAL" != "$UPSTREAM_COMMIT" ]; then
+            echo "::error::Upstream commit mismatch: $ACTUAL"
+            exit 1
+          fi
+          git -C upstream submodule update --init --recursive
+
+      - name: Apply Femboygram overlay
+        run: python3 scripts/apply_overlay.py --root upstream
+
+      - name: Check branding
+        run: python3 ci/check_overlay.py --root upstream
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Python 3.11 for Chaquopy
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Point Chaquopy at Python
+        run: echo "CHAQUOPY_BUILD_PYTHON=$(which python3.11 || which python)" >> "$GITHUB_ENV"
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1.2.23
+        with:
+          key: femboygram-android-ndk
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "build-tools;36.0.0 ndk;27.2.12479018 platforms;android-37.0"
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes nasm
+
+      - name: Configure SDK path and Gradle memory
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=${ANDROID_HOME}" > upstream/local.properties
+          MEMORY_KB=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+          MEMORY_GB=$((MEMORY_KB / 1024 / 1024))
+          echo "Detected memory: ${MEMORY_GB}GB"
+          if [ "$MEMORY_GB" -ge 12 ]; then
+            sed -i '/^org\.gradle\.jvmargs=/d' upstream/gradle.properties
+            echo "org.gradle.jvmargs=-Xmx8G -XX:MaxMetaspaceSize=2G -XX:+UseParallelGC -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8" >> upstream/gradle.properties
+          fi
+
+      - name: Restore release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "::error::RELEASE_KEYSTORE_BASE64 secret is not set"
+            exit 1
+          fi
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > upstream/TMessagesProj/release.keystore
+          echo "Release keystore restored"
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          ALIAS_NAME: ${{ secrets.ALIAS_NAME }}
+          ALIAS_PASS: ${{ secrets.ALIAS_PASS }}
+        run: |
+          set -euo pipefail
+          cd upstream
+          chmod +x gradlew
+          export BUILD_TIMESTAMP=$(date +%s)
+          ./gradlew TMessagesProj:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          APK=$(find upstream/TMessagesProj/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n1)
+          if [ -z "$APK" ]; then
+            echo "::error::APK was not produced"
+            exit 1
+          fi
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          echo "APK: $APK"
+          "${BUILD_TOOLS}/apksigner" verify --print-certs "$APK" | tee /tmp/femboygram-certs.txt
+          grep -q "CN=Femboygram" /tmp/femboygram-certs.txt \
+            || { echo "::error::APK is not signed with the Femboygram release key"; exit 1; }
+
+          BADGING=$("${BUILD_TOOLS}/aapt2" dump badging "$APK")
+          echo "$BADGING" | head -n 20
+          echo "$BADGING" | grep -q "package: name='com.gahaglet.femboygram'" \
+            || { echo "::error::unexpected package name"; exit 1; }
+          echo "$BADGING" | grep -q "application-label:'Femboygram'" \
+            || { echo "::error::unexpected application label"; exit 1; }
+
+          test -n "$(unzip -l "$APK" | grep -E 'lib/arm64-v8a/libtmessages[^/]*\.so' || true)" \
+            || { echo "::error::arm64 native library missing"; exit 1; }
+
+          TARGET="${{ env.NATIVE_TARGET }}"
+          OUT="Femboygram-${APP_VERSION}-${TARGET}.apk"
+          cp "$APK" "$OUT"
+          sha256sum "$OUT" | tee "$OUT.sha256"
+          echo "APK_PATH=$OUT" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Femboygram-${{ env.APP_VERSION }}-${{ env.NATIVE_TARGET }}
+          path: |
+            Femboygram-*.apk
+            Femboygram-*.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${APP_VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" "$APK_PATH.sha256" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" "$APK_PATH.sha256" \
+              --title "Femboygram ${APP_VERSION}" \
+              --notes "Femboygram для Android ${APP_VERSION}. Канал: https://t.me/femboygram149" \
+              --latest
+          fi
